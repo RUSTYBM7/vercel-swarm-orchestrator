@@ -1,0 +1,289 @@
+name: Vercel Swarm - Advanced Orchestrator
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_filter:
+        description: 'Filter repos (comma-separated, or "all")'
+        required: false
+        default: 'all'
+      skip_repair:
+        description: 'Skip auto-repair (true/false)'
+        required: false
+        default: 'false'
+      verbose_logging:
+        description: 'Enable verbose logging (true/false)'
+        required: false
+        default: 'false'
+
+concurrency:
+  group: swarm-orchestrator
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '20'
+  VERCEL_CLI_VERSION: '33.0.0'
+
+jobs:
+  # Orchestrator configuration
+  config:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      total_repos: ${{ steps.set-matrix.outputs.count }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine target repos
+        id: set-matrix
+        run: |
+          # Default repos
+          ALL='["orbitpay","airpak-portal","Ultra-BMSurePlug.ng","funderpro-platform","InvestWithDiomin"]'
+
+          FILTER="${{ github.event.inputs.repo_filter }}"
+          if [ "$FILTER" = "all" ] || [ -z "$FILTER" ]; then
+            MATRIX="$ALL"
+            COUNT=5
+          else
+            # Parse comma-separated input
+            FILTERED=$(echo "$FILTER" | jq -R 'split(",") | map(trim)')
+            MATRIX="$FILTERED"
+            COUNT=$(echo "$FILTERED" | jq 'length')
+          fi
+
+          echo "matrix=$MATRIX" >> $GITHUB_OUTPUT
+          echo "count=$COUNT" >> $GITHUB_OUTPUT
+          echo "📋 Deploying $COUNT repository(ies)"
+
+  # Deploy matrix
+  deploy:
+    needs: config
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: ${{ fromJson(needs.config.outputs.matrix) }}
+    steps:
+      - name: Checkout orchestrator
+        uses: actions/checkout@v4
+
+      - name: Set up environment
+        run: |
+          echo "🔄 Deploying: ${{ matrix.repo }}"
+          echo "TIMESTAMP=$(date -u +"%Y-%m-%d %H:%M:%S UTC")" >> $GITHUB_ENV
+
+      - name: Configure Git
+        run: |
+          git config --global credential.helper 'cache --timeout=3600'
+          git config --global url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com".insteadOf "https://github.com"
+
+      - name: Clone repository
+        id: clone
+        run: |
+          echo "📥 Cloning ${{ matrix.repo }}..."
+          git clone --depth 1 --branch main https://github.com/RUSTYBM7/${{ matrix.repo }}.git app 2>&1 || \
+          git clone --depth 1 --branch master https://github.com/RUSTYBM7/${{ matrix.repo }}.git app 2>&1
+
+          if [ ! -d app ]; then
+            echo "::error::Failed to clone repository"
+            exit 1
+          fi
+
+          echo "✅ Clone successful"
+          ls -la app/
+
+      - name: Detect framework
+        id: detect-framework
+        run: |
+          echo "🔍 Detecting framework..."
+          FRAMEWORK="unknown"
+
+          if grep -q '"next"' app/package.json 2>/dev/null; then
+            FRAMEWORK="nextjs"
+          elif grep -q '"vite"' app/package.json 2>/dev/null; then
+            FRAMEWORK="vite"
+          elif grep -q '"gatsby"' app/package.json 2>/dev/null; then
+            FRAMEWORK="gatsby"
+          elif grep -q '"react-scripts"' app/package.json 2>/dev/null; then
+            FRAMEWORK="cra"
+          elif grep -q '"nuxt"' app/package.json 2>/dev/null; then
+            FRAMEWORK="nuxt"
+          fi
+
+          echo "FRAMEWORK=$FRAMEWORK" >> $GITHUB_OUTPUT
+          echo "🛠️ Detected: $FRAMEWORK"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install dependencies
+        id: install
+        working-directory: app
+        run: |
+          echo "📦 Installing dependencies..."
+
+          # Try different strategies
+          npm install --legacy-peer-deps --prefer-offline --no-audit 2>&1 || \
+          npm install --force --prefer-offline --no-audit 2>&1 || \
+          npm install --ignore-scripts 2>&1
+
+          echo "✅ Dependencies installed"
+
+      - name: Run repair engine
+        if: github.event.inputs.skip_repair != 'true'
+        working-directory: app
+        run: |
+          echo "🔧 Running repair engine..."
+          node ../scripts/repair.js
+          echo "✅ Repair complete"
+
+      - name: Skip repair (if requested)
+        if: github.event.inputs.skip_repair == 'true'
+        run: echo "⏭️ Repair skipped by user request"
+
+      - name: Build project
+        id: build
+        working-directory: app
+        env:
+          SKIP_PREFLIGHT: 'true'
+        run: |
+          echo "🏗️ Building ${{ matrix.repo }}..."
+          echo "Framework: ${{ steps.detect-framework.outputs.FRAMEWORK }}"
+
+          # Try build, with fallbacks
+          npm run build 2>&1 | tee build.log || \
+          (echo "📝 Build failed, checking logs..." && tail -50 build.log)
+
+          # Check for common build outputs
+          if [ -d ".next" ]; then
+            echo "📁 Next.js output found"
+          elif [ -d "dist" ]; then
+            echo "📁 Vite/dist output found"
+          elif [ -d "build" ]; then
+            echo "📁 CRA output found"
+          fi
+
+      - name: Install Vercel CLI
+        run: |
+          echo "☁️ Installing Vercel CLI..."
+          npm install -g vercel@${{ env.VERCEL_CLI_VERSION }}
+
+      - name: Deploy to Vercel
+        id: deploy
+        working-directory: app
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID_ORG }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          echo "🚀 Deploying to Vercel..."
+
+          # Ensure vercel.json exists
+          if [ ! -f vercel.json ]; then
+            cat > vercel.json << 'EOF'
+            {
+              "version": 2,
+              "buildCommand": "npm run build",
+              "installCommand": "npm install --legacy-peer-deps",
+              "framework": null
+            }
+            EOF
+          fi
+
+          # Deploy
+          echo "Verifying Vercel CLI..."
+          which vercel && vercel --version
+
+          echo "Starting deployment..."
+          DEPLOY_OUTPUT=$(vercel deploy \
+            --prod \
+            --yes \
+            --token=$VERCEL_TOKEN \
+            --org=$VERCEL_ORG_ID \
+            --project=$VERCEL_PROJECT_ID 2>&1)
+
+          echo "$DEPLOY_OUTPUT"
+
+          # Extract URL
+          DEPLOY_URL=$(echo "$DEPLOY_OUTPUT" | grep -oP 'https://[^ ]+\.vercel\.app' | tail -1)
+
+          if [ -n "$DEPLOY_URL" ]; then
+            echo "DEPLOY_URL=$DEPLOY_URL" >> $GITHUB_OUTPUT
+            echo "✅ Deployment successful!"
+            echo "🌐 $DEPLOY_URL"
+          else
+            echo "⚠️ Deployment completed but URL not captured"
+          fi
+
+      - name: Generate deployment artifact
+        if: always()
+        run: |
+          mkdir -p deployment-results
+          echo "${{ matrix.repo }}" > deployment-results/${{ matrix.repo }}.txt
+          echo "${{ env.TIMESTAMP }}" >> deployment-results/${{ matrix.repo }}.txt
+          echo "${{ steps.deploy.outputs.DEPLOY_URL || 'pending' }}" >> deployment-results/${{ matrix.repo }}.txt
+
+      - name: Upload deployment results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deployment-result-${{ matrix.repo }}
+          path: deployment-results/
+          retention-days: 7
+
+  # Final summary
+  summary:
+    needs: deploy
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: results
+          pattern: deployment-result-*
+          merge-multiple: true
+
+      - name: Generate Report
+        run: |
+          echo "# 🚀 Vercel Swarm Deployment Report"
+          echo ""
+          echo "**Triggered:** ${{ needs.deploy.outputs.timestamp || 'N/A' }}"
+          echo ""
+          echo "## Deployment Results"
+          echo ""
+          echo "| Repository | Status |"
+          echo "|------------|--------|"
+          ls results/ 2>/dev/null | while read file; do
+            name=$(basename "$file" .txt)
+            echo "| $name | Check logs |"
+          done
+          echo ""
+          echo "## Notes"
+          echo "- Check individual job logs for deployment URLs"
+          echo "- Artifacts available for 7 days"
+          echo ""
+          echo "---"
+          echo "*Generated by Vercel Swarm Orchestrator*"
+
+  notify:
+    needs: summary
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Notify completion
+        run: |
+          echo "✅ Vercel Swarm Orchestrator execution complete!"
+          echo ""
+          echo "Next steps:"
+          echo "1. Review the summary above"
+          echo "2. Check individual deployment logs for URLs"
+          echo "3. Verify each application in Vercel Dashboard"

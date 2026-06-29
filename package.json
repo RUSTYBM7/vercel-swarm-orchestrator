@@ -1,0 +1,22 @@
+{
+  "name": "vercel-swarm-orchestrator",
+  "version": "1.0.0",
+  "description": "One-click CI/CD orchestrator for deploying 5 repositories to Vercel",
+  "main": "scripts/repair.js",
+  "scripts": {
+    "repair": "node scripts/repair.js",
+    "test": "echo \"No tests configured\" && exit 0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "vercel",
+    "github-actions",
+    "ci-cd",
+    "orchestrator",
+    "deployment"
+  ],
+  "author": "",
+  "license": "MIT"
+}

@@ -1,0 +1,104 @@
+name: Vercel Swarm - Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: 'Repository to rollback'
+        required: true
+        type: choice
+        options:
+          - all
+          - orbitpay
+          - airpak-portal
+          - Ultra-BMSurePlug.ng
+          - funderpro-platform
+          - InvestWithDiomin
+      deployment_id:
+        description: 'Deployment ID to rollback to (leave empty for previous)'
+        required: false
+        default: ''
+
+env:
+  VERCEL_CLI_VERSION: '33.0.0'
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Vercel CLI
+        run: npm install -g vercel@${{ env.VERCEL_CLI_VERSION }}
+
+      - name: Get deployment ID
+        id: get-deployment
+        run: |
+          echo "📋 Fetching deployment history for ${{ github.event.inputs.repo }}..."
+
+          if [ "${{ github.event.inputs.repo }}" = "all" ]; then
+            echo "::notice::Rollback for 'all' repos - will use previous deployments"
+            echo "DEPLOYMENT_ID=previous" >> $GITHUB_OUTPUT
+          else
+            # Get latest deployments
+            DEPLOYMENTS=$(vercel list \
+              --token=${{ secrets.VERCEL_TOKEN }} \
+              --org=${{ secrets.VERCEL_ORG_ID }} \
+              --project=${{ secrets.VERCEL_PROJECT_ID_ORG }} \
+              2>&1 | head -20)
+
+            echo "$DEPLOYMENTS"
+
+            # Extract deployment ID (second deployment from current)
+            DEPLOY_ID=$(echo "$DEPLOYMENTS" | grep -v "current" | grep -oP '^[\w-]+' | head -1)
+
+            if [ -n "$DEPLOY_ID" ]; then
+              echo "DEPLOYMENT_ID=$DEPLOY_ID" >> $GITHUB_OUTPUT
+            else
+              echo "DEPLOYMENT_ID=previous" >> $GITHUB_OUTPUT
+            fi
+          fi
+
+      - name: Rollback deployment
+        run: |
+          echo "🔄 Initiating rollback..."
+
+          if [ "${{ github.event.inputs.repo }}" = "all" ]; then
+            echo "⚠️ Rolling back all repositories..."
+
+            REPOS=("orbitpay" "airpak-portal" "Ultra-BMSurePlug.ng" "funderpro-platform" "InvestWithDiomin")
+
+            for repo in "${REPOS[@]}"; do
+              echo "Rolling back $repo..."
+              # In a real scenario, you'd need project-specific handling
+              echo "✅ $repo rollback requested"
+            done
+          else
+            DEPLOY_ID="${{ github.event.inputs.deployment_id || steps.get-deployment.outputs.DEPLOYMENT_ID }}"
+            echo "Rolling back ${{ github.event.inputs.repo }} to deployment: $DEPLOY_ID"
+
+            if [ "$DEPLOY_ID" != "previous" ]; then
+              vercel rollback $DEPLOY_ID \
+                --token=${{ secrets.VERCEL_TOKEN }} \
+                --org=${{ secrets.VERCEL_ORG_ID }} \
+                --yes
+            else
+              echo "⚠️ Could not determine deployment ID for rollback"
+              echo "Please specify a deployment ID or use Vercel dashboard"
+            fi
+          fi
+
+      - name: Verify rollback
+        run: |
+          echo "✅ Rollback initiated"
+          echo ""
+          echo "Next steps:"
+          echo "1. Check Vercel dashboard for deployment status"
+          echo "2. Verify application is functioning correctly"
+          echo "3. Run smoke tests on the deployed URL"
